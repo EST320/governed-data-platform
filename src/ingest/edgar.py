@@ -12,11 +12,17 @@ Design choices:
   re-downloading anything.
 - Each landed file gets two lineage columns, _source_file and _ingested_at,
   so any row can be traced back to the archive it came from.
+- Lines with too many fields are never dropped silently. If the extra tab sits
+  inside a double-quoted field the line is repaired; otherwise it is rejected.
+  Both kinds are written, as the original line, to
+
+      data/malformed/<table>/year=YYYY/quarter=Q/part-0.parquet
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import os
 import time
@@ -72,6 +78,117 @@ def download(year: int, quarter: int, dest_dir: Path, user_agent: str,
     raise RuntimeError("unreachable")
 
 
+def merge_quoted_tabs(fields: list[str], n_columns: int) -> list[str] | None:
+    """Rejoin a double-quoted field that was split by a tab inside it.
+
+    Returns the repaired fields, or None if that does not give exactly
+    n_columns. There is no guessing: without quotes around the tab, nothing in
+    the line says which column the extra field belongs to.
+    """
+    merged: list[str] = []
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if field.startswith('"'):
+            # An odd number of quotes means the quoted field is still open.
+            while field.count('"') % 2 and i < len(fields):
+                field += "\t" + fields[i]
+                i += 1
+            if field.count('"') % 2:
+                return None  # a stray quote, not a quoted field
+        merged.append(field)
+    return merged if len(merged) == n_columns else None
+
+
+class _WellFormedLines(io.RawIOBase):
+    """Byte stream of an EDGAR table without its over-long lines.
+
+    pandas aborts the whole file on a line with too many fields, or can drop
+    the line, which would break the row count. This sets such lines aside in
+    `overlong` while streaming, so a multi-GB table never has to fit in memory
+    twice.
+    """
+
+    def __init__(self, fh) -> None:
+        self._lines = iter(fh)
+        self._header = next(self._lines, b"").rstrip(b"\r\n")
+        self.columns = self._header.decode("utf-8").split("\t")
+        self.overlong: list[tuple[int, str]] = []  # (line number in the file, line)
+        self.n_lines = 0                            # data lines, blank ones excluded
+        self._buffer = self._header + b"\n"
+        self._line_no = 1
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, target) -> int:
+        max_tabs = len(self.columns) - 1
+        while not self._buffer:
+            chunk = []
+            size = 0
+            for line in self._lines:
+                self._line_no += 1
+                line = line.rstrip(b"\r\n")
+                if not line:
+                    continue
+                self.n_lines += 1
+                if line.count(b"\t") > max_tabs:
+                    self.overlong.append((self._line_no, line.decode("utf-8", "replace")))
+                    continue
+                chunk.append(line)
+                size += len(line)
+                if size >= 1 << 20:
+                    break
+            else:
+                if not chunk:
+                    return 0
+            if chunk:
+                self._buffer = b"\n".join(chunk) + b"\n"
+        n = min(len(target), len(self._buffer))
+        target[:n] = self._buffer[:n]
+        self._buffer = self._buffer[n:]
+        return n
+
+
+def read_table(fh) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Parse one EDGAR table. Returns (rows, malformed lines).
+
+    Every data line of the file ends up in rows, or in malformed with
+    action = 'rejected'. Lines with action = 'repaired' are in both.
+    """
+    lines = _WellFormedLines(fh)
+    df = pd.read_csv(
+        io.BufferedReader(lines, buffer_size=1 << 20),
+        sep="\t", dtype=str, keep_default_na=False,
+        encoding="utf-8", encoding_errors="replace", lineterminator="\n",
+        quoting=3,  # csv.QUOTE_NONE: EDGAR text fields contain stray quotes
+    )
+    repaired, malformed = [], []
+    for line_no, text in lines.overlong:
+        fields = text.split("\t")
+        fixed = merge_quoted_tabs(fields, len(lines.columns))
+        if fixed is not None:
+            repaired.append(fixed)
+        malformed.append((line_no, len(fields), "rejected" if fixed is None else "repaired", text))
+    if repaired:
+        df = pd.concat([df, pd.DataFrame(repaired, columns=df.columns, dtype=str)], ignore_index=True)
+    rejected = len(malformed) - len(repaired)
+    if len(df) + rejected != lines.n_lines:
+        raise RuntimeError(f"row count mismatch: {lines.n_lines} lines read, "
+                           f"{len(df)} rows + {rejected} rejected")
+    return df, pd.DataFrame(malformed, columns=["line_no", "n_fields", "action", "raw_line"])
+
+
+def _write_partition(df: pd.DataFrame, root: Path, table: str, year: int, quarter: int) -> None:
+    """Replace one partition and nothing else."""
+    part_dir = root / table / f"year={year}" / f"quarter={quarter}"
+    for old in part_dir.glob("*.parquet"):
+        old.unlink()
+    part_dir.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(part_dir / "part-0.parquet", index=False)
+
+
 def land(archive: Path, raw_root: Path, year: int, quarter: int) -> dict[str, int]:
     """Extract sub/num/tag from an archive and write them as Parquet partitions.
 
@@ -86,19 +203,16 @@ def land(archive: Path, raw_root: Path, year: int, quarter: int) -> dict[str, in
             if member not in members:
                 raise FileNotFoundError(f"{member} missing from {archive.name}")
             with zf.open(member) as fh:
-                df = pd.read_csv(
-                    fh, sep="\t", dtype=str, keep_default_na=False,
-                    encoding="utf-8", encoding_errors="replace",
-                    quoting=3,  # csv.QUOTE_NONE: EDGAR text fields contain stray quotes
-                )
-            df["_source_file"] = f"{archive.name}/{member}"
-            df["_ingested_at"] = ingested_at
+                df, malformed = read_table(fh)
+            for frame in (df, malformed):
+                frame["_source_file"] = f"{archive.name}/{member}"
+                frame["_ingested_at"] = ingested_at
 
-            part_dir = raw_root / table / f"year={year}" / f"quarter={quarter}"
-            part_dir.mkdir(parents=True, exist_ok=True)
-            for old in part_dir.glob("*.parquet"):
-                old.unlink()  # overwrite the partition, nothing else
-            df.to_parquet(part_dir / "part-0.parquet", index=False)
+            _write_partition(df, raw_root, table, year, quarter)
+            _write_partition(malformed, raw_root.parent / "malformed", table, year, quarter)
+            if len(malformed):
+                log.warning("%s %dQ%d: %d malformed lines %s", table, year, quarter,
+                            len(malformed), malformed["action"].value_counts().to_dict())
             counts[table] = len(df)
             log.info("landed %s %dQ%d: %d rows", table, year, quarter, len(df))
     return counts

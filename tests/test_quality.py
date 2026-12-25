@@ -108,3 +108,17 @@ def test_results_are_recorded_even_when_the_gate_fails(db):
     assert runs == 2   # the passing run and the failing one
     lines = (data / "warehouse" / "quality_log.jsonl").read_text().splitlines()
     assert json.loads(lines[-1])["run_id"] != json.loads(lines[0])["run_id"]
+
+
+def test_lines_rejected_at_ingestion_count_towards_the_quarantine_rate(db):
+    data, path = db
+    part = data / "malformed" / "num" / "year=2024" / "quarter=1"
+    part.mkdir(parents=True, exist_ok=True)
+    out = (part / "part-0.parquet").as_posix()
+    con = duckdb.connect()
+    con.execute(f"COPY (SELECT unnest(['repaired', 'repaired']) AS action) TO '{out}' (FORMAT parquet)")
+    assert result(q.evaluate(path, data, COLUMN_LINEAGE), "quarantine_rate_below_1pct").passed  # repaired = not lost
+    con.execute(f"COPY (SELECT 'rejected' AS action) TO '{out}' (FORMAT parquet)")
+    with pytest.raises(q.QualityGateError):  # 1 of 8 rows lost
+        q.evaluate(path, data, COLUMN_LINEAGE)
+    con.close()

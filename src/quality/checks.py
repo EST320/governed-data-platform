@@ -222,11 +222,11 @@ def gate(results: list[CheckResult]) -> None:
         raise QualityGateError(failed, results)
 
 
-def _count_parquet(con: duckdb.DuckDBPyConnection, path: Path) -> int:
+def _count_parquet(con: duckdb.DuckDBPyConnection, path: Path, where: str = "TRUE") -> int:
     if not path.exists() or not any(path.rglob("*.parquet")):
         return 0
     glob = str(path / "**" / "*.parquet").replace("\\", "/")
-    return int(con.execute(f"SELECT count(*) FROM read_parquet('{glob}')").fetchone()[0])
+    return int(con.execute(f"SELECT count(*) FROM read_parquet('{glob}') WHERE {where}").fetchone()[0])
 
 
 def evaluate(warehouse: Path, data_dir: Path, declared_lineage: dict | None = None) -> list[CheckResult]:
@@ -235,7 +235,9 @@ def evaluate(warehouse: Path, data_dir: Path, declared_lineage: dict | None = No
     con = duckdb.connect(str(warehouse))
     try:
         staged = _count_parquet(con, data_dir / "staging" / "num")
-        quarantined = _count_parquet(con, data_dir / "quarantine" / "num")
+        # Rows can be lost at two points: rejected by staging, or never parsed at ingestion.
+        quarantined = (_count_parquet(con, data_dir / "quarantine" / "num")
+                       + _count_parquet(con, data_dir / "malformed" / "num", "action = 'rejected'"))
         rate = quarantined / (staged + quarantined) if staged + quarantined else 0.0
         results = run(con, checks(staged, rate, declared_lineage))
         record(con, results, data_dir / "warehouse" / "quality_log.jsonl")

@@ -66,6 +66,7 @@ flowchart LR
 | Layer | Path | Contents |
 |---|---|---|
 | raw | `data/raw/<table>/year=YYYY/quarter=Q/` | source as landed, every column a string |
+| malformed | `data/malformed/<table>/year=YYYY/quarter=Q/` | source lines with too many fields, original text plus `action` (`repaired` / `rejected`) |
 | staging | `data/staging/<table>/year=YYYY/quarter=Q/` | typed, trimmed, one row per natural key |
 | quarantine | `data/quarantine/<table>/year=YYYY/quarter=Q/` | rejected rows, raw values plus `_reject_reason` |
 | filing versions | `data/staging/filing_versions/` | every filing linked to its earlier and later versions |
@@ -248,6 +249,12 @@ native Windows need extra Hadoop binaries.
 two lineage columns, `_source_file` and `_ingested_at`. Typing and cleaning
 belong in the transform layer, where they can be tested and changed without
 re-downloading anything.
+
+**Broken lines are repaired only when the file says how.** Some `num.txt` lines
+contain a tab inside a double-quoted field, which gives them one field too many.
+If the quotes show where the field starts and ends, it is rejoined. Otherwise the
+line is rejected, kept as is in `data/malformed`, and counted in the quarantine
+rate of the quality gate. Ingestion checks `lines read = rows landed + rejected`.
 
 **Idempotent by partition.** Re-running a quarter replaces that quarter's
 partitions and nothing else.
